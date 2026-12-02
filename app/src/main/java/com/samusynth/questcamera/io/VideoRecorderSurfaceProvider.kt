@@ -1,14 +1,9 @@
 package com.samusynth.questcamera.io
 
-import android.graphics.Bitmap
 import android.graphics.SurfaceTexture
-import java.io.ByteArrayOutputStream
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.Executors
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
-import android.media.MediaMuxer
 import android.opengl.EGL14
 import android.opengl.EGLConfig
 import android.opengl.EGLContext
@@ -17,7 +12,6 @@ import android.opengl.EGLExt
 import android.opengl.EGLSurface
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
-import android.opengl.GLES30
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
@@ -25,8 +19,8 @@ import android.util.Log
 import android.view.Surface
 import com.samusynth.questcamera.core.CameraSessionManager
 import com.samusynth.questcamera.core.ISurfaceProvider
-import java.io.BufferedWriter
 import java.io.File
+import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -47,6 +41,22 @@ import java.util.concurrent.atomic.AtomicReference
  * absolute 1/frameRate bin of the sensor clock (so both eyes encode the same
  * instants), never manufactures a duplicate, and writes an exact n/frameRate
  * presentation timeline into the MP4.
+ *
+ * Threads (per eye): the *camera thread* (this worker, the SurfaceTexture's
+ * consumer) only latches, selects and renders exposures into the encoder; it
+ * never touches storage or drains the encoder, because blocking it lets the
+ * SurfaceTexture queue overflow and loses camera exposures. The *encoder output
+ * thread* drains MediaCodec, lays out MP4 fragments and joins sidecar rows with
+ * their Camera2 results. The *durable I/O thread* ([DurableIoQueue], bounded and
+ * ordered) is the only one that writes or fsyncs files while recording; when it
+ * falls [FragmentedMp4Writer.DEFAULT_IO_QUEUE_CAPACITY] jobs behind, the eye
+ * ends with a capture error instead of stalling the camera.
+ *
+ * Crash safety: the MP4 is fragmented ([FragmentedMp4Writer], one fsynced
+ * fragment per GOP). A sidecar row is queued only behind the fragment holding
+ * its frame and then fsynced, so a killed process leaves both readable up to the
+ * last durable GOP and the sidecar never names a frame the MP4 lacks (it may lag
+ * by rows still waiting on their capture result).
  *
  * Bookkeeping never stops the encoder: every encoded frame gets a sidecar row
  * stamped with its SurfaceTexture (sensor) timestamp; exposure duration and the
@@ -114,22 +124,51 @@ class VideoRecorderSurfaceProvider(
         exposureTimeNs: Long,
     ) = pipeline.onCaptureResult(frameNumber, sensorTimestampNs, exposureTimeNs)
 
-    fun updateOutputFile(path: String, frameTimestampPath: String) =
+    // Every method Unity calls through JNI declares its return type: an expression body infers
+    // it, and stopRecording's inferred Unit? compiled to ()Lkotlin/Unit; in a6e6bd3, so OQC's
+    // Call("stopRecording") (()V) found no method at the first stop on pod5 (build 75, sx#4210).
+    // UnityJniAbiTest holds each descriptor OQC calls.
+    fun updateOutputFile(path: String, frameTimestampPath: String): Unit {
         pipeline.updateOutputFiles(path, frameTimestampPath)
+    }
 
-    fun startRecording() = pipeline.startRecording()
+    fun startRecording(): Unit {
+        pipeline.startRecording()
+    }
 
-    fun requestStopRecording() = pipeline.requestStopRecording()
+    /** Pod setup's Scan QR: decode QR codes from this camera's frames while not recording. */
+    fun startQrScan(): Unit {
+        pipeline.startQrScan()
+    }
 
-    fun stopRecording() = pipeline.stopRecording()
+    fun stopQrScan(): Unit {
+        pipeline.stopQrScan()
+    }
 
-    fun getPreviewPacket(): ByteArray? = pipeline.getPreviewPacket()
+    /** The first QR text decoded since [startQrScan], or "" (null does not cross JNI cleanly). */
+    fun getQrResult(): String = pipeline.qrResult() ?: ""
+
+    fun requestStopRecording(): Unit {
+        pipeline.requestStopRecording()
+    }
+
+    fun stopRecording(): Unit {
+        pipeline.stopRecording()
+    }
 
     fun getSourceFrameCount(): Long = pipeline.sourceFrameCount()
 
     fun getSourceDroppedFrameCount(): Long = pipeline.sourceDroppedFrameCount()
 
     fun getSelectedFrameCount(): Long = pipeline.selectedFrameCount()
+
+    /**
+     * The first failure that ended (or is ending) this recording, with every cause, as soon as
+     * it happens on any recorder thread; "" while the recording is healthy (null does not
+     * cross JNI cleanly). [stopRecording] still finalizes what was recorded and then throws
+     * this same failure.
+     */
+    fun getCaptureError(): String = pipeline.captureError() ?: ""
 
     /** JSON object of capture-quality counters for the recording metadata sidecar. */
     fun getCaptureReportJson(): String = pipeline.captureReportJson()
@@ -144,7 +183,9 @@ class VideoRecorderSurfaceProvider(
      */
     fun getStreamGeometryJson(): String = pipeline.streamGeometryJson()
 
-    override fun close() = pipeline.close()
+    override fun close(): Unit {
+        pipeline.close()
+    }
 
     companion object {
         private const val CAPTURE_CONTRACT_FRAME_RATE = 30
@@ -188,21 +229,6 @@ private class FixedFrameRateVideoPipeline(
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
     private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
     private var eglConfig: EGLConfig? = null
-    private val previewRequested = AtomicBoolean(false)
-    private val previewBusy = AtomicBoolean(false)
-    private val previewEncoder = Executors.newSingleThreadExecutor()
-    private val previewPacket = AtomicReference<ByteArray?>(null)
-    private var lastPreviewNs = 0L
-    private var previewBuffer = 0
-    private var previewFence = 0L
-    private var previewStamp = 0L
-    private val previewSize = 512
-
-    fun getPreviewPacket(): ByteArray? {
-        previewRequested.set(true)
-        return previewPacket.get()
-    }
-
     private var pbufferSurface: EGLSurface = EGL14.EGL_NO_SURFACE
     private var encoderEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
 
@@ -222,9 +248,12 @@ private class FixedFrameRateVideoPipeline(
     private var sourceSequenceErrorCount = 0L
     private var exposureMissingCount = 0L
     private val recentSourceTimestampsNs = ArrayDeque<Long>()
-    // Worker-thread counters (frame callback / stop only).
+    // Encoder-output-thread counters, read after stop.
+    @Volatile
     private var captureResultMissingCount = 0L
+    @Volatile
     private var gopViolationCount = 0L
+    // Camera-thread counter.
     private var timestampRegressionCount = 0L
     private var selectedMeanRateHz = 0.0
     private var selectedMaxGapNs = 0L
@@ -241,17 +270,40 @@ private class FixedFrameRateVideoPipeline(
 
     private var codec: MediaCodec? = null
     private var codecInputSurface: Surface? = null
-    private var muxer: MediaMuxer? = null
-    private var muxerStarted = false
-    private var muxerTrackIndex = -1
+    private var mp4: FragmentedMp4Writer? = null
+    // Encoder output thread only.
     private val bufferInfo = MediaCodec.BufferInfo()
     private var submittedFrameCount = 0L
+    @Volatile
     private var writtenFrameCount = 0L
     private val exposureSelector = ExposureFrameSelector(frameRate)
-    private val submittedFrameTimestamps = ArrayDeque<Long>()
+    // Camera thread publishes before each encoder swap; the encoder output thread takes.
+    private val frameHandoff = EncoderFrameHandoff()
     private val pendingFrameTimestampRows = ArrayDeque<PendingFrameTimestampRow>()
-    private var frameTimestampWriter: BufferedWriter? = null
+    // Opened on the camera thread at start; written, fsynced and closed on the I/O and
+    // encoder output threads (see runEncoderOutput).
+    @Volatile
+    private var frameTimestampStream: FileOutputStream? = null
+    @Volatile
     private var captureFailure: Throwable? = null
+    private var encoderOutputThread: Thread? = null
+    // Camera thread signals the end of input; the encoder output thread records the end of
+    // stream and decides each pass from both (see runEncoderOutput).
+    private val drainState = EncoderDrainState()
+    @Volatile
+    private var encoderOutputFailure: Throwable? = null
+    // The first failure of this recording on any thread, reported when it happens.
+    private val firstFailure = AtomicReference<Throwable?>()
+    @Volatile
+    private var firstFailureText: String? = null
+    // Durability evidence: the I/O queue's worst backlog and slowest fragment write + fsync.
+    @Volatile
+    private var ioMaxQueuedFragments = 0
+    @Volatile
+    private var ioMaxFragmentDurableNs = 0L
+    // Per-stage worst case of the last recording, in capture_report.stage_max_ns. Each is
+    // written by one thread and read after stop.
+    private val stageMax = StageMaxima()
 
     @Volatile
     private var isRecording = false
@@ -263,6 +315,8 @@ private class FixedFrameRateVideoPipeline(
     private var isClosed = false
 
     private val gopFrameCount = frameRate * iFrameIntervalSeconds
+    // Camera thread: when the previous frame callback of this recording began.
+    private var lastFrameCallbackNs = 0L
 
     init {
         runOnWorkerBlocking("initialize EGL camera surface") {
@@ -307,7 +361,6 @@ private class FixedFrameRateVideoPipeline(
         // result must not lose it because the source runs fast.
         val horizonNs = sensorTimestampNs - CAPTURE_RESULT_RETENTION_NS
         captureResults.keys.removeAll { it < horizonNs }
-        worker.post { flushFrameTimestampRows(force = false) }
     }
 
     fun updateOutputFiles(path: String, frameTimestampPath: String) = synchronized(stateLock) {
@@ -325,6 +378,9 @@ private class FixedFrameRateVideoPipeline(
         if (recordingSessionActive) return@synchronized
 
         val recordingFile = outputFile
+        encoderOutputThread?.let { previous ->
+            check(!previous.isAlive) { "The previous recording's encoder output is still finishing" }
+        }
         runOnWorkerBlocking("start fixed-rate recording") {
             if (codec == null) {
                 // Defensive fallback for callers that start without first selecting
@@ -333,9 +389,11 @@ private class FixedFrameRateVideoPipeline(
             }
             submittedFrameCount = 0L
             writtenFrameCount = 0L
-            submittedFrameTimestamps.clear()
+            frameHandoff.clear()
             pendingFrameTimestampRows.clear()
             captureFailure = null
+            firstFailure.set(null)
+            firstFailureText = null
             val sourceRateHz = measureSourceRateHz()
             observedSourceRateHz = sourceRateHz
             // An unmeasured source is not a slow one: the session requests
@@ -350,6 +408,10 @@ private class FixedFrameRateVideoPipeline(
             timestampRegressionCount = 0L
             selectedMeanRateHz = 0.0
             selectedMaxGapNs = 0L
+            ioMaxQueuedFragments = 0
+            ioMaxFragmentDurableNs = 0L
+            stageMax.reset()
+            lastFrameCallbackNs = 0L
             synchronized(captureStatsLock) {
                 sourceFrameCount = 0L
                 sourceDroppedFrameCount = 0L
@@ -358,7 +420,15 @@ private class FixedFrameRateVideoPipeline(
                 exposureMissingCount = 0L
                 captureStatsActive = true
             }
-            openFrameTimestampWriter(frameTimestampFile)
+            val activeCodec = codec ?: error("Encoder is not prepared")
+            val writer = mp4 ?: error("MP4 writer is not prepared")
+            val sidecar = openFrameTimestampWriter(frameTimestampFile, writer)
+            drainState.reset()
+            encoderOutputFailure = null
+            encoderOutputThread = Thread(
+                { runEncoderOutput(activeCodec, writer, sidecar) },
+                "EncoderOutput-${outputWidth}x${outputHeight}",
+            ).apply { start() }
             recordingSessionActive = true
             isRecording = true
             val sourceRate = sourceRateHz?.let { "%.3f Hz".format(it) } ?: "unknown"
@@ -377,6 +447,23 @@ private class FixedFrameRateVideoPipeline(
     }
 
     fun sourceFrameCount(): Long = synchronized(captureStatsLock) { sourceFrameCount }
+
+    fun captureError(): String? = firstFailureText
+
+    /**
+     * Records [failure] as this recording's failure if it is the first, and says so in the log
+     * at once, with its causes, so the app can end the episode instead of learning it at stop.
+     */
+    private fun reportFailure(stage: String, failure: Throwable) {
+        val described = IllegalStateException(
+            "$stage after $writtenFrameCount frames: ${CaptureFailure.describe(failure)}",
+            failure,
+        )
+        if (firstFailure.compareAndSet(null, described)) {
+            firstFailureText = described.message
+            Log.e(TAG, "Capture failed: ${described.message}", failure)
+        }
+    }
 
     fun sourceDroppedFrameCount(): Long =
         synchronized(captureStatsLock) { sourceDroppedFrameCount }
@@ -401,7 +488,10 @@ private class FixedFrameRateVideoPipeline(
             "\"timestamp_regression_count\":$timestampRegressionCount," +
             "\"gop_violation_count\":$gopViolationCount," +
             "\"selected_mean_fps\":${"%.4f".format(java.util.Locale.ROOT, selectedMeanRateHz)}," +
-            "\"selected_max_gap_ns\":$selectedMaxGapNs" +
+            "\"selected_max_gap_ns\":$selectedMaxGapNs," +
+            "\"stage_max_ns\":${stageMax.toJson()}," +
+            "\"io_max_queued_jobs\":${stageMax.ioMaxQueuedJobs}," +
+            "\"io_queue_capacity\":${stageMax.ioQueueCapacity}" +
             "}"
     }
 
@@ -433,30 +523,74 @@ private class FixedFrameRateVideoPipeline(
         if (!recordingSessionActive) return@synchronized
         isRecording = false
 
+        var stopFailure: Throwable? = null
+        try {
+            // On the camera thread, so it follows the last encoder swap.
+            runOnWorkerBlocking("signal the end of the encoder input") {
+                try {
+                    codec?.signalEndOfInputStream()
+                } finally {
+                    drainState.signalEndOfInput()
+                }
+            }
+        } catch (failure: Throwable) {
+            stopFailure = failure
+            drainState.signalEndOfInput()
+        }
+        // The encoder output thread drains to end of stream, queues the last fragment and
+        // sidecar rows, waits until they are durable and closes both files. Joined here, on
+        // the caller, never on the camera thread.
+        val output = encoderOutputThread
+        output?.join(WORKER_TIMEOUT_SECONDS * 1_000L)
+        val outputStillRunning = output?.isAlive == true
+        if (outputStillRunning) {
+            stopFailure = stopFailure ?: IllegalStateException(
+                "Timed out waiting for the encoder output to become durable",
+            )
+        }
+
+        // Finalizing always runs; a failure is thrown after it, as itself (the first one the
+        // recording reported, with its causes), never wrapped in a stop failure.
+        var finalFailure: Throwable? = null
         runOnWorkerBlocking("stop fixed-rate recording") {
             try {
-                codec?.signalEndOfInputStream()
-                drainEncoder(endOfStream = true)
-                check(submittedFrameTimestamps.isEmpty()) {
-                    "Encoder finalized with ${submittedFrameTimestamps.size} unmatched frame timestamps"
-                }
-                flushFrameTimestampRows(force = true)
+                stopFailure?.let { reportFailure("Stop failed", it) }
+                encoderOutputFailure?.let { reportFailure("Encoder output failed", it) }
+                captureFailure?.let { reportFailure("Camera exposure capture failed", it) }
                 exposureSelector.qualityOrNull()?.let { quality ->
                     selectedMeanRateHz = quality.meanRateHz
                     selectedMaxGapNs = quality.maxGapNs
-                    check(quality.frameCount == writtenFrameCount) {
-                        "Selected ${quality.frameCount} exposures but encoded $writtenFrameCount frames"
+                    if (quality.frameCount != writtenFrameCount) {
+                        reportFailure(
+                            "Stop found the encoder short",
+                            IllegalStateException(
+                                "Selected ${quality.frameCount} exposures but encoded " +
+                                    "$writtenFrameCount frames",
+                            ),
+                        )
                     }
                 }
-                captureFailure?.let { throw IllegalStateException("Camera exposure capture failed", it) }
+                finalFailure = firstFailure.get()
             } finally {
                 captureStatsActive = false
                 recordingSessionActive = false
-                closeFrameTimestampWriter()
+                // Kept while it still runs, so the next start refuses to share its state.
+                if (!outputStillRunning) encoderOutputThread = null
+                // The encoder output thread finished and closed both files; if it is still
+                // running it still owns them, so they are detached here, never closed under it.
+                mp4 = null
+                frameTimestampStream = null
                 releaseEncoderAndMuxer()
             }
-            Log.i(TAG, "Stopped fixed-rate recording after $writtenFrameCount frames")
+            Log.i(
+                TAG,
+                "Stopped fixed-rate recording after $writtenFrameCount frames " +
+                    "(fragment I/O: max queued $ioMaxQueuedFragments, slowest durable " +
+                    "${"%.1f".format(java.util.Locale.ROOT, ioMaxFragmentDurableNs / 1e6)} ms; " +
+                    "stage max ns ${stageMax.toJson()})",
+            )
         }
+        finalFailure?.let { throw it }
     }
 
     override fun close() = synchronized(stateLock) {
@@ -470,15 +604,9 @@ private class FixedFrameRateVideoPipeline(
             isClosed = true
             worker.removeCallbacksAndMessages(null)
             releaseEncoderAndMuxer()
-            if (previewFence != 0L) GLES30.glDeleteSync(previewFence)
-            if (previewBuffer != 0) GLES30.glDeleteBuffers(1, intArrayOf(previewBuffer), 0)
-            previewFence = 0L
-            previewBuffer = 0
             releaseGl()
         }
 
-        previewEncoder.shutdownNow()
-        previewPacket.set(null)
         workerThread.quitSafely()
         if (Thread.currentThread() !== workerThread) {
             workerThread.join()
@@ -495,7 +623,7 @@ private class FixedFrameRateVideoPipeline(
             EGL14.EGL_GREEN_SIZE, 8,
             EGL14.EGL_BLUE_SIZE, 8,
             EGL14.EGL_ALPHA_SIZE, 8,
-            EGL14.EGL_RENDERABLE_TYPE, 0x0040 /* EGL_OPENGL_ES3_BIT_KHR */,
+            EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
             EGL_RECORDABLE_ANDROID, 1,
             EGL14.EGL_NONE,
         )
@@ -511,7 +639,7 @@ private class FixedFrameRateVideoPipeline(
             eglDisplay,
             eglConfig,
             EGL14.EGL_NO_CONTEXT,
-            intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE),
+            intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE),
             0,
         )
         check(eglContext != EGL14.EGL_NO_CONTEXT) { "Unable to create EGL context" }
@@ -519,7 +647,7 @@ private class FixedFrameRateVideoPipeline(
         pbufferSurface = EGL14.eglCreatePbufferSurface(
             eglDisplay,
             eglConfig,
-            intArrayOf(EGL14.EGL_WIDTH, previewSize, EGL14.EGL_HEIGHT, previewSize, EGL14.EGL_NONE),
+            intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE),
             0,
         )
         check(pbufferSurface != EGL14.EGL_NO_SURFACE) { "Unable to create EGL pbuffer" }
@@ -553,31 +681,42 @@ private class FixedFrameRateVideoPipeline(
             texture.setDefaultBufferSize(sourceWidth, sourceHeight)
             texture.setOnFrameAvailableListener({ availableTexture ->
                 if (isClosed) return@setOnFrameAvailableListener
+                // Camera thread: latch, select and render only. Draining the encoder and
+                // every file write happen on the encoder output and I/O threads.
+                val callbackStartNs = System.nanoTime()
+                val recording = isRecording
                 try {
                     makeCurrent(pbufferSurface)
                     availableTexture.updateTexImage()
+                    val latchedNs = System.nanoTime()
                     availableTexture.getTransformMatrix(textureTransform)
                     if (firstTextureTransform == null) {
                         firstTextureTransform = textureTransform.copyOf()
                     }
                     val surfaceTimestampNs = availableTexture.timestamp
-                    if (isRecording && selectExposure(surfaceTimestampNs)) {
+                    if (recording && selectExposure(surfaceTimestampNs)) {
+                        val renderStartNs = System.nanoTime()
                         renderEncoderFrame(surfaceTimestampNs)
+                        stageMax.encoderRender.record(System.nanoTime() - renderStartNs)
                     }
-                    if (isRecording) drainEncoder(endOfStream = false)
+                    if (recording) stageMax.updateTexImage.record(latchedNs - callbackStartNs)
+                    else if (qrScanActive) grabQrFrame()
                 } catch (failure: Throwable) {
-                    // Only encoder/EGL failures reach here; sidecar bookkeeping is
-                    // counted, never thrown.
+                    // Only encoder/EGL failures reach here.
                     if (!isClosed) {
                         captureFailure = failure
                         isRecording = false
-                        Log.e(TAG, "Unable to encode camera exposure", failure)
+                        reportFailure("Unable to encode camera exposure", failure)
                     }
                 }
-                // Optional preview errors must never enter the encoder failure path.
-                try { previewFrame(availableTexture.timestamp) }
-                catch (failure: Exception) { Log.w(TAG, "Preview unavailable", failure) }
-                flushFrameTimestampRows(force = false)
+                if (recording) {
+                    val endNs = System.nanoTime()
+                    stageMax.cameraFrameCallback.record(endNs - callbackStartNs)
+                    if (lastFrameCallbackNs != 0L) {
+                        stageMax.cameraFrameInterval.record(callbackStartNs - lastFrameCallbackNs)
+                    }
+                    lastFrameCallbackNs = callbackStartNs
+                }
             }, worker)
         }
         cameraInputSurface = Surface(surfaceTexture)
@@ -618,9 +757,16 @@ private class FixedFrameRateVideoPipeline(
             codec = newCodec
             codecInputSurface = newInputSurface
             encoderEglSurface = newEglSurface
-            muxer = MediaMuxer(recordingFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-            muxerStarted = false
-            muxerTrackIndex = -1
+            // MediaMuxer truncated the session file here; keep that. The writer fills it
+            // from the encoder's first output format on.
+            recordingFile.outputStream().close()
+            mp4 = FragmentedMp4Writer(
+                file = recordingFile,
+                width = outputWidth,
+                height = outputHeight,
+                frameRate = frameRate,
+                gopFrames = gopFrameCount,
+            )
             newCodec.start()
         } catch (failure: Throwable) {
             runCatching { newCodec.release() }
@@ -641,20 +787,7 @@ private class FixedFrameRateVideoPipeline(
         // The whole source texture onto the whole encoder surface: an isotropic
         // resample, since the constructor requires equal aspects.
         makeCurrent(encoderEglSurface)
-        drawTexture(outputWidth, outputHeight)
-
-        val presentationNs = submittedFrameCount * 1_000_000_000L / frameRate
-        check(EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, presentationNs)) {
-            "eglPresentationTimeANDROID failed"
-        }
-        check(EGL14.eglSwapBuffers(eglDisplay, encoderEglSurface)) { "Encoder eglSwapBuffers failed" }
-        submittedFrameTimestamps.addLast(surfaceTimestampNs)
-        submittedFrameCount++
-        makeCurrent(pbufferSurface)
-    }
-
-    private fun drawTexture(width: Int, height: Int) {
-        GLES20.glViewport(0, 0, width, height)
+        GLES20.glViewport(0, 0, outputWidth, outputHeight)
         GLES20.glClearColor(0f, 0f, 0f, 1f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
         GLES20.glUseProgram(shaderProgram)
@@ -670,89 +803,95 @@ private class FixedFrameRateVideoPipeline(
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, externalTextureId)
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
 
-    }
-
-    private fun previewFrame(stamp: Long) {
-        // A zero-timeout fence poll: never wait for GPU readback on the encoder worker.
-        if (previewFence != 0L) {
-            val ready = GLES30.glClientWaitSync(previewFence, 0, 0)
-            if (ready == GLES30.GL_TIMEOUT_EXPIRED) return
-            GLES30.glDeleteSync(previewFence)
-            previewFence = 0L
-            if (ready == GLES30.GL_WAIT_FAILED) { previewBusy.set(false); return }
-            try {
-                GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, previewBuffer)
-                val mapped = GLES30.glMapBufferRange(GLES30.GL_PIXEL_PACK_BUFFER, 0,
-                    previewSize * previewSize * 4, GLES30.GL_MAP_READ_BIT) as? ByteBuffer
-                    ?: error("preview buffer not ready")
-                val rgba = ByteArray(previewSize * previewSize * 4)
-                mapped.get(rgba)
-                check(GLES30.glUnmapBuffer(GLES30.GL_PIXEL_PACK_BUFFER))
-                val captured = previewStamp
-                previewEncoder.execute { encodePreview(rgba, captured) }
-            } catch (failure: Exception) {
-                previewBusy.set(false)
-                throw failure
-            } finally { GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0) }
+        val presentationNs = submittedFrameCount * 1_000_000_000L / frameRate
+        check(EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, presentationNs)) {
+            "eglPresentationTimeANDROID failed"
         }
-        if (!previewRequested.get() || stamp - lastPreviewNs < 500_000_000L ||
-            !previewBusy.compareAndSet(false, true)) return
-        previewRequested.set(false)
-        lastPreviewNs = stamp
-        try {
-            makeCurrent(pbufferSurface)
-            drawTexture(previewSize, previewSize)
-            if (previewBuffer == 0) {
-                val names = IntArray(1)
-                GLES30.glGenBuffers(1, names, 0)
-                previewBuffer = names[0]
-                GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, previewBuffer)
-                GLES30.glBufferData(GLES30.GL_PIXEL_PACK_BUFFER, previewSize * previewSize * 4,
-                    null, GLES30.GL_STREAM_READ)
-            } else GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, previewBuffer)
-            // Offset into the PBO, not a CPU buffer. The GPU fills it asynchronously.
-            GLES30.glReadPixels(0, 0, previewSize, previewSize, GLES30.GL_RGBA,
-                GLES30.GL_UNSIGNED_BYTE, 0)
-            previewStamp = stamp
-            previewFence = GLES30.glFenceSync(GLES30.GL_SYNC_GPU_COMMANDS_COMPLETE, 0)
-            check(previewFence != 0L && GLES30.glGetError() == GLES30.GL_NO_ERROR)
-            GLES30.glFlush()
-        } catch (failure: Exception) {
-            if (previewFence != 0L) GLES30.glDeleteSync(previewFence)
-            previewFence = 0L
-            previewBusy.set(false)
-            throw failure
-        } finally { GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0) }
+        // The exposure is published before the swap: the encoder can emit this frame on the
+        // output thread before eglSwapBuffers returns.
+        frameHandoff.submit(surfaceTimestampNs) {
+            check(EGL14.eglSwapBuffers(eglDisplay, encoderEglSurface)) { "Encoder eglSwapBuffers failed" }
+        }
+        submittedFrameCount++
+        makeCurrent(pbufferSurface)
     }
 
-    private fun encodePreview(rgba: ByteArray, stamp: Long) {
+    /**
+     * Encoder output thread, one per recording: drains the encoder until its end-of-stream
+     * buffer is dequeued (the camera thread signals the end of input at stop), then queues the
+     * last fragment and the remaining sidecar rows, waits until they are durable, and closes
+     * both files. Never touches EGL.
+     *
+     * Each pass is decided by [EncoderDrainState]: the end of stream is usually dequeued by a
+     * poll that began before the end-of-input flag was set, and it ends the loop at once. Only
+     * an end of stream that never comes costs the bounded [EOS_TIMEOUT_MS] wait, once.
+     */
+    private fun runEncoderOutput(
+        activeCodec: MediaCodec,
+        writer: FragmentedMp4Writer,
+        sidecar: FileOutputStream,
+    ) {
+        var failure: Throwable? = null
         try {
-            val flipped = ByteBuffer.allocate(rgba.size)
-            val stride = previewSize * 4
-            for (y in previewSize - 1 downTo 0) flipped.put(rgba, y * stride, stride)
-            flipped.rewind()
-            val bitmap = Bitmap.createBitmap(previewSize, previewSize, Bitmap.Config.ARGB_8888)
-            try {
-                bitmap.copyPixelsFromBuffer(flipped)
-                val encoded = ByteArrayOutputStream()
-                check(bitmap.compress(Bitmap.CompressFormat.JPEG, 80, encoded))
-                val jpeg = encoded.toByteArray()
-                previewPacket.set(ByteBuffer.allocate(8 + jpeg.size).order(ByteOrder.BIG_ENDIAN)
-                    .putLong(stamp).put(jpeg).array())
-            } finally { bitmap.recycle() }
-        } catch (failure: Exception) {
-            Log.w(TAG, "Preview JPEG unavailable", failure)
-        } finally { previewBusy.set(false) }
+            while (true) {
+                when (drainState.nextPass()) {
+                    EncoderDrainState.Pass.DONE -> break
+                    EncoderDrainState.Pass.POLL ->
+                        drainEncoder(activeCodec, writer, sidecar, endOfStream = false)
+                    EncoderDrainState.Pass.DRAIN_TO_END ->
+                        drainEncoder(activeCodec, writer, sidecar, endOfStream = true)
+                    EncoderDrainState.Pass.GIVE_UP -> {
+                        // Recorded, not fatal: what the encoder emitted is finalized as is.
+                        Log.w(
+                            TAG,
+                            "${outputFile.name}: the encoder sent no end of stream within " +
+                                "$EOS_TIMEOUT_MS ms of the end of input; finalizing " +
+                                "$writtenFrameCount frames",
+                        )
+                        break
+                    }
+                }
+            }
+            check(frameHandoff.pendingCount == 0) {
+                "Encoder finalized with ${frameHandoff.pendingCount} unmatched frame timestamps"
+            }
+            writer.queuePendingFragment()
+            queueFrameTimestampRows(writer, sidecar, force = true)
+        } catch (thrown: Throwable) {
+            failure = thrown
+            // Loud: the camera thread stops feeding this eye and stop reports the cause.
+            isRecording = false
+            reportFailure("Encoder output failed", thrown)
+        }
+        try {
+            writer.finish()
+        } catch (thrown: Throwable) {
+            failure = failure ?: thrown
+            Log.e(TAG, "Unable to finalize fragmented MP4", thrown)
+        } finally {
+            writer.close()
+            // finish()/close() ran every queued sidecar job, each already fsynced.
+            runCatching { sidecar.close() }
+                .onFailure { Log.e(TAG, "Unable to close frame timestamp sidecar", it) }
+            ioMaxQueuedFragments = maxOf(ioMaxQueuedFragments, writer.maxQueuedFragments)
+            ioMaxFragmentDurableNs = maxOf(ioMaxFragmentDurableNs, writer.maxFragmentDurableNs)
+            stageMax.recordWriter(writer)
+        }
+        encoderOutputFailure = failure
     }
 
-    private fun drainEncoder(endOfStream: Boolean) {
-        val activeCodec = codec ?: return
+    private fun drainEncoder(
+        activeCodec: MediaCodec,
+        writer: FragmentedMp4Writer,
+        sidecar: FileOutputStream,
+        endOfStream: Boolean,
+    ) {
         val deadlineMs = if (endOfStream) SystemClock.uptimeMillis() + EOS_TIMEOUT_MS else 0L
 
         while (true) {
             val outputIndex = activeCodec.dequeueOutputBuffer(
                 bufferInfo,
-                if (endOfStream) EOS_DEQUEUE_TIMEOUT_US else 0L,
+                if (endOfStream) EOS_DEQUEUE_TIMEOUT_US else OUTPUT_POLL_TIMEOUT_US,
             )
 
             when {
@@ -760,13 +899,15 @@ private class FixedFrameRateVideoPipeline(
                     if (!endOfStream || SystemClock.uptimeMillis() >= deadlineMs) return
                 }
                 outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                    check(!muxerStarted) { "Encoder output format changed twice" }
-                    val activeMuxer = muxer ?: error("Muxer is unavailable")
-                    muxerTrackIndex = activeMuxer.addTrack(activeCodec.outputFormat)
-                    activeMuxer.start()
-                    muxerStarted = true
+                    check(!writer.isStarted) { "Encoder output format changed twice" }
+                    val format = activeCodec.outputFormat
+                    writer.start(
+                        sps = format.csdBytes("csd-0"),
+                        pps = format.csdBytes("csd-1"),
+                    )
                 }
                 outputIndex >= 0 -> {
+                    val sampleStartNs = System.nanoTime()
                     val outputBuffer = activeCodec.getOutputBuffer(outputIndex)
                         ?: error("Encoder output buffer $outputIndex is null")
 
@@ -775,7 +916,7 @@ private class FixedFrameRateVideoPipeline(
                     }
 
                     if (bufferInfo.size > 0) {
-                        check(muxerStarted) { "Encoded sample arrived before muxer format" }
+                        check(writer.isStarted) { "Encoded sample arrived before the encoder format" }
                         val isSyncFrame =
                             bufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
                         val expectedSyncFrame = writtenFrameCount % gopFrameCount == 0L
@@ -792,22 +933,29 @@ private class FixedFrameRateVideoPipeline(
                         outputBuffer.position(bufferInfo.offset)
                         outputBuffer.limit(bufferInfo.offset + bufferInfo.size)
 
-                        // Normalize at the mux boundary as a final guarantee that MP4
-                        // packet PTS values are exactly n/frameRate, independent of any
-                        // timestamp quantization performed by the hardware encoder.
-                        bufferInfo.presentationTimeUs = writtenFrameCount * 1_000_000L / frameRate
-                        muxer?.writeSampleData(muxerTrackIndex, outputBuffer, bufferInfo)
-                        val surfaceTimestampNs = submittedFrameTimestamps.pollFirst()
+                        // The writer stamps sample n at exactly n/frameRate, independent of
+                        // any timestamp quantization performed by the hardware encoder.
+                        val surfaceTimestampNs = frameHandoff.takeForEncodedSample()
                             ?: error("Encoded sample has no source exposure timestamp")
+                        val queuedBefore = writer.durableSampleCount
+                        writer.writeSample(outputBuffer, isSyncFrame)
                         pendingFrameTimestampRows.addLast(
                             PendingFrameTimestampRow(writtenFrameCount, surfaceTimestampNs),
                         )
                         writtenFrameCount++
+                        if (writer.durableSampleCount != queuedBefore) {
+                            // A fragment was just queued: its rows go behind it.
+                            queueFrameTimestampRows(writer, sidecar, force = false)
+                        }
                     }
 
                     val reachedEos = bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
                     activeCodec.releaseOutputBuffer(outputIndex, false)
-                    if (reachedEos) return
+                    stageMax.encoderOutput.record(System.nanoTime() - sampleStartNs)
+                    if (reachedEos) {
+                        drainState.reachEndOfStream()
+                        return
+                    }
                 }
             }
         }
@@ -829,21 +977,119 @@ private class FixedFrameRateVideoPipeline(
         }
         codec = null
 
-        muxer?.let { activeMuxer ->
-            if (muxerStarted) runCatching { activeMuxer.stop() }
-                .onFailure { Log.e(TAG, "Unable to finalize MP4 muxer", it) }
-            runCatching { activeMuxer.release() }
+        // Only a writer no recording used reaches here; a recording's encoder output thread
+        // finishes its own (see stopRecording).
+        mp4?.let { writer ->
+            runCatching { writer.finish() }
+                .onFailure { Log.e(TAG, "Unable to finalize fragmented MP4", it) }
+            writer.close()
         }
-        muxer = null
-        muxerStarted = false
-        muxerTrackIndex = -1
-        submittedFrameTimestamps.clear()
-        pendingFrameTimestampRows.clear()
+        mp4 = null
+        // frameHandoff and pendingFrameTimestampRows belong to the encoder output
+        // thread while it runs; startRecording clears them before starting the next one.
+    }
+
+    // ── QR scan (pod setup): only while not recording, at most every QR_SCAN_INTERVAL_MS ──
+
+    @Volatile
+    private var qrScanActive = false
+    @Volatile
+    private var qrResult: String? = null
+    @Volatile
+    private var qrDecoding = false
+    private var lastQrGrabMs = 0L
+    private var qrFramebuffer = 0
+    private var qrTexture = 0
+    private val qrDecoder = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private lateinit var qrTexCoordBuffer: FloatBuffer
+
+    fun startQrScan() {
+        qrResult = null
+        qrScanActive = true
+    }
+
+    fun stopQrScan() {
+        qrScanActive = false
+    }
+
+    /** The first QR text decoded since [startQrScan], or null. */
+    fun qrResult(): String? = qrResult
+
+    /**
+     * Renders the centre of the camera frame (where a phone held up shows its code) at
+     * QR_SCAN_SIZE into an offscreen texture, reads it back and decodes it off this thread.
+     * Never runs while recording, so the recorder's cadence is untouched.
+     */
+    private fun grabQrFrame() {
+        val now = SystemClock.uptimeMillis()
+        if (qrDecoding || qrResult != null || now - lastQrGrabMs < QR_SCAN_INTERVAL_MS) return
+        lastQrGrabMs = now
+        if (qrFramebuffer == 0) {
+            val ids = IntArray(1)
+            GLES20.glGenTextures(1, ids, 0)
+            qrTexture = ids[0]
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, qrTexture)
+            GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, QR_SCAN_SIZE, QR_SCAN_SIZE, 0,
+                GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+            GLES20.glGenFramebuffers(1, ids, 0)
+            qrFramebuffer = ids[0]
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, qrFramebuffer)
+            GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0,
+                GLES20.GL_TEXTURE_2D, qrTexture, 0)
+            check(GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) == GLES20.GL_FRAMEBUFFER_COMPLETE) {
+                "QR framebuffer incomplete"
+            }
+            val lo = 0.5f - QR_SCAN_CROP / 2f
+            val hi = 0.5f + QR_SCAN_CROP / 2f
+            qrTexCoordBuffer = floatBufferOf(lo, lo, hi, lo, lo, hi, hi, hi)
+        }
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, qrFramebuffer)
+        GLES20.glViewport(0, 0, QR_SCAN_SIZE, QR_SCAN_SIZE)
+        GLES20.glUseProgram(shaderProgram)
+        vertexBuffer.position(0)
+        qrTexCoordBuffer.position(0)
+        GLES20.glEnableVertexAttribArray(positionLocation)
+        GLES20.glVertexAttribPointer(positionLocation, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
+        GLES20.glEnableVertexAttribArray(texCoordLocation)
+        GLES20.glVertexAttribPointer(texCoordLocation, 2, GLES20.GL_FLOAT, false, 0, qrTexCoordBuffer)
+        GLES20.glUniformMatrix4fv(texMatrixLocation, 1, false, textureTransform, 0)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, externalTextureId)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        val pixels = ByteBuffer.allocateDirect(QR_SCAN_SIZE * QR_SCAN_SIZE * 4).order(ByteOrder.nativeOrder())
+        GLES20.glReadPixels(0, 0, QR_SCAN_SIZE, QR_SCAN_SIZE, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, pixels)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        val rgba = ByteArray(pixels.capacity())
+        pixels.position(0)
+        pixels.get(rgba)
+        qrDecoding = true
+        qrDecoder.execute {
+            try {
+                QrDecoder.decode(rgba, QR_SCAN_SIZE, QR_SCAN_SIZE)?.let { text ->
+                    if (qrScanActive && qrResult == null) {
+                        qrResult = text
+                        Log.i(TAG, "QR code decoded (${text.length} chars)")
+                    }
+                }
+            } catch (failure: Throwable) {
+                Log.w(TAG, "QR decode failed", failure)
+            } finally {
+                qrDecoding = false
+            }
+        }
     }
 
     private fun releaseGl() {
         if (eglDisplay == EGL14.EGL_NO_DISPLAY) return
         makeCurrent(pbufferSurface)
+        qrScanActive = false
+        qrDecoder.shutdownNow()
+        if (qrFramebuffer != 0) GLES20.glDeleteFramebuffers(1, intArrayOf(qrFramebuffer), 0)
+        if (qrTexture != 0) GLES20.glDeleteTextures(1, intArrayOf(qrTexture), 0)
+        qrFramebuffer = 0
+        qrTexture = 0
 
         surfaceTexture?.setOnFrameAvailableListener(null)
         cameraInputSurface.release()
@@ -947,12 +1193,53 @@ private class FixedFrameRateVideoPipeline(
                 position(0)
             }
 
-    private fun openFrameTimestampWriter(file: File) {
+    /**
+     * Camera thread, at start: opens (truncates) the sidecar and queues its header's write and
+     * fsync first on the recording's I/O queue, so it is durable before any fragment and a
+     * killed session that kept a fragment never leaves a 0-byte sidecar.
+     */
+    private fun openFrameTimestampWriter(file: File, writer: FragmentedMp4Writer): FileOutputStream {
         closeFrameTimestampWriter()
         file.parentFile?.mkdirs()
-        frameTimestampWriter = file.bufferedWriter().also { writer ->
-            writer.write(FRAME_TIMESTAMP_HEADER)
-            writer.newLine()
+        val stream = FileOutputStream(file)
+        frameTimestampStream = stream
+        queueSidecarBytes(writer, stream, FrameTimestampSidecar.headerLine())
+        return stream
+    }
+
+    /**
+     * Encoder output thread: formats the rows of frames already in a queued fragment and
+     * queues their write + fsync behind that fragment, so a row is on disk only once its frame
+     * is. See [takeFrameTimestampRows] for rows still waiting on a capture result.
+     */
+    private fun queueFrameTimestampRows(
+        writer: FragmentedMp4Writer,
+        sidecar: FileOutputStream,
+        force: Boolean,
+    ) {
+        val rows = takeFrameTimestampRows(force, queuedFrameCount = writer.durableSampleCount)
+        if (rows.isNotEmpty()) queueSidecarBytes(writer, sidecar, rows)
+    }
+
+    /**
+     * Queues an append + fsync of [text] on the I/O thread. A sidecar write failure is
+     * recorded and surfaced at stop, never thrown into the MP4's queue: losing sidecar rows
+     * must not stop the encoder.
+     */
+    private fun queueSidecarBytes(writer: FragmentedMp4Writer, stream: FileOutputStream, text: String) {
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        writer.enqueueIo {
+            try {
+                val startNs = System.nanoTime()
+                stream.write(bytes)
+                val writtenNs = System.nanoTime()
+                stream.fd.sync()
+                stageMax.sidecarWrite.record(writtenNs - startNs)
+                stageMax.sidecarFsync.record(System.nanoTime() - writtenNs)
+            } catch (failure: java.io.IOException) {
+                captureFailure = captureFailure ?: failure
+                reportFailure("Unable to write frame timestamp sidecar", failure)
+            }
         }
     }
 
@@ -968,63 +1255,63 @@ private class FixedFrameRateVideoPipeline(
     }
 
     /**
-     * Write sidecar rows in encoded order. Rows wait a bounded number of frames
-     * for their Camera2 result (results normally trail buffers by ~2 frames);
-     * a row whose result never arrives is written with -1 enrichment and
-     * counted, so one missing result can neither block nor lose the sidecar.
-     * With [force] (stop), stragglers get [CAPTURE_RESULT_TIMEOUT_MS] then the
-     * same treatment.
+     * Encoder output thread: the sidecar rows of frames already in a queued fragment
+     * (index < [queuedFrameCount]), in encoded order. Rows wait a bounded number of frames
+     * for their Camera2 result (results normally trail buffers by ~2 frames); a row whose
+     * result never arrives is written with -1 enrichment and counted, so one missing result
+     * can neither block nor lose the sidecar. With [force] (stop), the stragglers share one
+     * [CAPTURE_RESULT_TIMEOUT_MS] grace, then the same treatment: a fresh grace per straggler
+     * made a stop whose results had stopped arriving wait 500 ms per pending row (pod5
+     * 2026-11-15, right eye: five rows, 2.5 s of a 7.5 s stop).
      */
-    private fun flushFrameTimestampRows(force: Boolean) {
-        val writer = frameTimestampWriter ?: return
-        var deadlineMs = if (force) SystemClock.uptimeMillis() + CAPTURE_RESULT_TIMEOUT_MS else 0L
-        try {
-            while (pendingFrameTimestampRows.isNotEmpty()) {
-                val pending = pendingFrameTimestampRows.first()
-                var capture = captureResults.remove(pending.surfaceTimestampNs)
-                if (capture == null) {
-                    val framesBehind = writtenFrameCount - pending.index
-                    if (!force && framesBehind < CAPTURE_RESULT_MAX_LAG_FRAMES) return
-                    if (force && SystemClock.uptimeMillis() < deadlineMs) {
-                        Thread.sleep(1L)
-                        continue
-                    }
-                    captureResultMissingCount++
-                    Log.w(
-                        TAG,
-                        "No Camera2 capture result for encoded exposure " +
-                            "${pending.surfaceTimestampNs} ns at frame ${pending.index}",
-                    )
-                    capture = CameraFrameTimestamp(
-                        captureFrameNumber = UNKNOWN,
-                        sensorTimestampNs = pending.surfaceTimestampNs,
-                        exposureTimeNs = UNKNOWN,
-                    )
-                    // The next straggler gets a fresh (short) grace period.
-                    if (force) deadlineMs = SystemClock.uptimeMillis() + CAPTURE_RESULT_TIMEOUT_MS
+    private fun takeFrameTimestampRows(force: Boolean, queuedFrameCount: Long): String {
+        val rows = StringBuilder()
+        val deadlineMs = if (force) SystemClock.uptimeMillis() + CAPTURE_RESULT_TIMEOUT_MS else 0L
+        while (pendingFrameTimestampRows.isNotEmpty()) {
+            val pending = pendingFrameTimestampRows.first()
+            if (pending.index >= queuedFrameCount) break
+            var capture = captureResults.remove(pending.surfaceTimestampNs)
+            if (capture == null) {
+                val framesBehind = writtenFrameCount - pending.index
+                if (!force && framesBehind < CAPTURE_RESULT_MAX_LAG_FRAMES) break
+                if (force && SystemClock.uptimeMillis() < deadlineMs) {
+                    Thread.sleep(1L)
+                    continue
                 }
-                writer.write(
-                    "${pending.index},${capture.sensorTimestampNs},${capture.exposureTimeNs}," +
-                        "${capture.captureFrameNumber},${pending.surfaceTimestampNs},false",
+                captureResultMissingCount++
+                Log.w(
+                    TAG,
+                    "No Camera2 capture result for encoded exposure " +
+                        "${pending.surfaceTimestampNs} ns at frame ${pending.index}",
                 )
-                writer.newLine()
-                pendingFrameTimestampRows.removeFirst()
+                capture = CameraFrameTimestamp(
+                    captureFrameNumber = UNKNOWN,
+                    sensorTimestampNs = pending.surfaceTimestampNs,
+                    exposureTimeNs = UNKNOWN,
+                )
             }
-        } catch (failure: java.io.IOException) {
-            // Losing sidecar rows must never stop the encoder; surface it at stop.
-            captureFailure = captureFailure ?: failure
-            Log.e(TAG, "Unable to write frame timestamp sidecar", failure)
+            FrameTimestampSidecar.appendRow(
+                rows,
+                index = pending.index,
+                sensorTimestampNs = capture.sensorTimestampNs,
+                exposureTimeNs = capture.exposureTimeNs,
+                captureFrameNumber = capture.captureFrameNumber,
+                surfaceTimestampNs = pending.surfaceTimestampNs,
+            )
+            pendingFrameTimestampRows.removeFirst()
         }
+        return rows.toString()
     }
 
+    /** Closes a sidecar no encoder output thread owns (a recording that never started). */
     private fun closeFrameTimestampWriter() {
-        frameTimestampWriter?.let { writer ->
-            runCatching {
-                writer.flush()
-                writer.close()
-            }.onFailure { Log.e(TAG, "Unable to finalize frame timestamp sidecar", it) }
+        runCatching { mp4?.awaitDurable() }
+            .onFailure { Log.e(TAG, "Unable to wait for queued MP4 fragments", it) }
+        frameTimestampStream?.let { stream ->
+            runCatching { stream.close() }
+                .onFailure { Log.e(TAG, "Unable to close frame timestamp sidecar", it) }
         }
-        frameTimestampWriter = null
+        frameTimestampStream = null
     }
 
     private fun runOnWorkerBlocking(operation: String, block: () -> Unit) {
@@ -1048,7 +1335,9 @@ private class FixedFrameRateVideoPipeline(
         check(finished.await(WORKER_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
             "Timed out waiting to $operation"
         }
-        failure.get()?.let { throw IllegalStateException("Failed to $operation", it) }
+        failure.get()?.let {
+            throw IllegalStateException("Failed to $operation: ${CaptureFailure.describe(it)}", it)
+        }
     }
 
     companion object {
@@ -1057,6 +1346,8 @@ private class FixedFrameRateVideoPipeline(
         private const val WORKER_TIMEOUT_SECONDS = 15L
         private const val EOS_TIMEOUT_MS = 5_000L
         private const val EOS_DEQUEUE_TIMEOUT_US = 10_000L
+        // The encoder output thread's poll: bounds how late it notices the end of input.
+        private const val OUTPUT_POLL_TIMEOUT_US = 10_000L
         private const val CAPTURE_RESULT_TIMEOUT_MS = 500L
         private const val CAPTURE_RESULT_RETENTION_NS = 5_000_000_000L
         private const val CAPTURE_RESULT_MAX_LAG_FRAMES = 30L
@@ -1065,9 +1356,10 @@ private class FixedFrameRateVideoPipeline(
         private const val MIN_SOURCE_RATE_WINDOW_FRAMES = 10
         private const val PASS_THROUGH_SOURCE_MAX_HZ = 35.0
         private const val NANOS_PER_SECOND = 1_000_000_000L
-        private const val FRAME_TIMESTAMP_HEADER =
-            "encoded_frame_index,sensor_timestamp_ns,exposure_time_ns," +
-                "capture_frame_number,surface_timestamp_ns,is_duplicate"
+        // QR scan: the centre 60 % of the frame at 768 px, five tries a second.
+        private const val QR_SCAN_SIZE = 768
+        private const val QR_SCAN_CROP = 0.6f
+        private const val QR_SCAN_INTERVAL_MS = 200L
 
         private const val VERTEX_SHADER = """
             attribute vec4 aPosition;
@@ -1092,11 +1384,87 @@ private class FixedFrameRateVideoPipeline(
     }
 }
 
+/** A codec-specific-data buffer (`csd-0`/`csd-1`) as bytes, start code included. */
+private fun MediaFormat.csdBytes(key: String): ByteArray {
+    val buffer = getByteBuffer(key) ?: error("Encoder output format has no $key")
+    val bytes = ByteArray(buffer.remaining())
+    buffer.duplicate().get(bytes)
+    return bytes
+}
+
 private data class CameraFrameTimestamp(
     val captureFrameNumber: Long,
     val sensorTimestampNs: Long,
     val exposureTimeNs: Long,
 )
+
+/**
+ * Worst case of each recording stage, for `capture_report.stage_max_ns`. Each [Max] has one
+ * writer thread; values are read after stop.
+ */
+private class StageMaxima {
+    class Max {
+        @Volatile
+        var ns = 0L
+            private set
+
+        fun record(elapsedNs: Long) {
+            if (elapsedNs > ns) ns = elapsedNs
+        }
+
+        fun reset() {
+            ns = 0L
+        }
+    }
+
+    // Camera thread.
+    val cameraFrameCallback = Max()
+    val cameraFrameInterval = Max()
+    val updateTexImage = Max()
+    val encoderRender = Max()
+    // Encoder output thread.
+    val encoderOutput = Max()
+    // I/O thread.
+    val sidecarWrite = Max()
+    val sidecarFsync = Max()
+    @Volatile
+    var fragmentWriteNs = 0L
+    @Volatile
+    var fragmentFsyncNs = 0L
+    @Volatile
+    var ioMaxQueuedJobs = 0
+    @Volatile
+    var ioQueueCapacity = FragmentedMp4Writer.DEFAULT_IO_QUEUE_CAPACITY
+
+    fun reset() {
+        listOf(
+            cameraFrameCallback, cameraFrameInterval, updateTexImage, encoderRender,
+            encoderOutput, sidecarWrite, sidecarFsync,
+        ).forEach(Max::reset)
+        fragmentWriteNs = 0L
+        fragmentFsyncNs = 0L
+        ioMaxQueuedJobs = 0
+    }
+
+    fun recordWriter(writer: FragmentedMp4Writer) {
+        fragmentWriteNs = maxOf(fragmentWriteNs, writer.maxFragmentWriteNs)
+        fragmentFsyncNs = maxOf(fragmentFsyncNs, writer.maxFragmentSyncNs)
+        ioMaxQueuedJobs = maxOf(ioMaxQueuedJobs, writer.maxQueuedIoJobs)
+        ioQueueCapacity = writer.ioQueueCapacity
+    }
+
+    fun toJson(): String = "{" +
+        "\"camera_frame_callback\":${cameraFrameCallback.ns}," +
+        "\"camera_frame_interval\":${cameraFrameInterval.ns}," +
+        "\"update_tex_image\":${updateTexImage.ns}," +
+        "\"encoder_render\":${encoderRender.ns}," +
+        "\"encoder_output\":${encoderOutput.ns}," +
+        "\"fragment_write\":$fragmentWriteNs," +
+        "\"fragment_fsync\":$fragmentFsyncNs," +
+        "\"sidecar_write\":${sidecarWrite.ns}," +
+        "\"sidecar_fsync\":${sidecarFsync.ns}" +
+        "}"
+}
 
 private data class PendingFrameTimestampRow(
     val index: Long,
