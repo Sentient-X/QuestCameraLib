@@ -221,13 +221,17 @@ class RigUsbBridge(context: Context) : AutoCloseable {
 
         /** UVC wrist camera. */
         const val WRIST_CAMERA_VENDOR_ID = 0x32E4
+        /** The Sonix wrist camera. */
         const val WRIST_CAMERA_PRODUCT_ID = 0x9230
+        /** The SunplusIT global-shutter wrist camera (sx `sx_yubi::model::MODELS`, sx#7289). */
+        const val WRIST_CAMERA_GS_PRODUCT_ID = 0x0234
         /** Espressif (ESP32-C6 gripper encoders, any product id). */
         const val ESPRESSIF_VENDOR_ID = 0x303A
 
         @JvmStatic
         fun isRigDevice(vendorId: Int, productId: Int): Boolean =
-            (vendorId == WRIST_CAMERA_VENDOR_ID && productId == WRIST_CAMERA_PRODUCT_ID) ||
+            (vendorId == WRIST_CAMERA_VENDOR_ID &&
+                (productId == WRIST_CAMERA_PRODUCT_ID || productId == WRIST_CAMERA_GS_PRODUCT_ID)) ||
                 vendorId == ESPRESSIF_VENDOR_ID
 
         /** A device with a video-class interface (a UVC camera). */
