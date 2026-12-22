@@ -10,7 +10,7 @@ import org.junit.Test
 class ExposureFrameSelectorTest {
     @Test
     fun selectsFreshExposuresFromFiftyHertzSourceAtThirtyHertz() {
-        val selector = ExposureFrameSelector(frameRate = 30)
+        val selector = ExposureFrameSelector(frameRate = 30, requestedMaxFps = 60)
         val selected = (0..100)
             .map { 1_000_000_000L + it * 20_000_000L }
             .filter(selector::select)
@@ -28,8 +28,8 @@ class ExposureFrameSelectorTest {
         // Quest 3S at [60,60]: both cameras on one 20 ms lattice, identical
         // SENSOR_TIMESTAMPs. Each eye owns its own selector; both must agree.
         val lattice = twentyMillisecondLattice(originNs = 7_654_321_000L, count = 501)
-        val leftEye = ExposureFrameSelector(frameRate = 30)
-        val rightEye = ExposureFrameSelector(frameRate = 30)
+        val leftEye = ExposureFrameSelector(frameRate = 30, requestedMaxFps = 60)
+        val rightEye = ExposureFrameSelector(frameRate = 30, requestedMaxFps = 60)
 
         val leftSelected = lattice.filter(leftEye::select)
         val rightSelected = lattice.filter(rightEye::select)
@@ -41,7 +41,7 @@ class ExposureFrameSelectorTest {
 
     @Test
     fun selectsThreeOfFiveLatticeSlotsWithTwentyFortyFortyGapsAtThirtyHertz() {
-        val selector = ExposureFrameSelector(frameRate = 30)
+        val selector = ExposureFrameSelector(frameRate = 30, requestedMaxFps = 60)
         val selected = twentyMillisecondLattice(originNs = 1_000_000_000L, count = 501)
             .filter(selector::select)
         val gaps = selected.zipWithNext { earlier, later -> later - earlier }
@@ -59,11 +59,11 @@ class ExposureFrameSelectorTest {
     @Test
     fun selectorStartedMidLatticePicksTheSameAbsoluteSlotsAsOneStartedAtTheOrigin() {
         val lattice = twentyMillisecondLattice(originNs = 1_000_000_000L, count = 200)
-        val fromOrigin = ExposureFrameSelector(frameRate = 30)
+        val fromOrigin = ExposureFrameSelector(frameRate = 30, requestedMaxFps = 60)
         val originSelected = lattice.filter(fromOrigin::select)
 
         for (startSlot in 1 until 10) {
-            val lateStarter = ExposureFrameSelector(frameRate = 30)
+            val lateStarter = ExposureFrameSelector(frameRate = 30, requestedMaxFps = 60)
             val lateSelected = lattice.drop(startSlot).filter(lateStarter::select)
 
             // The first frame after start is always taken (a recording begins
@@ -80,13 +80,12 @@ class ExposureFrameSelectorTest {
 
     @Test
     fun exposesTheNominalGridPeriod() {
-        assertEquals(33_333_333L, ExposureFrameSelector(frameRate = 30).gridPeriodNs)
+        assertEquals(33_333_333L, ExposureFrameSelector(frameRate = 30, requestedMaxFps = 60).gridPeriodNs)
     }
 
     @Test
-    fun passesEveryFreshExposureFromObservedThirtyHertzSource() {
-        val selector = ExposureFrameSelector(frameRate = 30)
-        selector.reset(passThroughSource = true)
+    fun passesEveryFreshExposureFromRequestedThirtyHertzSource() {
+        val selector = ExposureFrameSelector(frameRate = 30, requestedMaxFps = 30)
         val timestamps = listOf(
             1_000_000_000L,
             1_020_000_000L,
@@ -101,8 +100,44 @@ class ExposureFrameSelectorTest {
     }
 
     @Test
+    fun pairedSelectorsKeepTheirModeAfterDifferentSimulatedHistories() {
+        val left = ExposureFrameSelector(frameRate = 30, requestedMaxFps = 60)
+        val right = ExposureFrameSelector(frameRate = 30, requestedMaxFps = 60)
+        // Simulate the Rig 17 rates with 60 samples spanning 108 and 59 intervals.
+        val history = twentyMillisecondLattice(originNs = 1_000_000_000L, count = 109)
+        (history.take(30) + history.takeLast(30)).forEach { left.select(it) }
+        history.takeLast(60).forEach { right.select(it) }
+        left.reset()
+        right.reset()
+
+        val frames = twentyMillisecondLattice(originNs = 4_000_000_000L, count = 50)
+        assertEquals("absolute_grid", left.selectionMode)
+        assertEquals(left.selectionMode, right.selectionMode)
+        val selected = frames.filter(left::select)
+        assertEquals(30, selected.size)
+        assertEquals(selected, frames.filter(right::select))
+    }
+
+    @Test
+    fun requestedRateControlsBothReportedModeAndSelectionAtTheBoundary() {
+        val frames = twentyMillisecondLattice(originNs = 1_000_000_000L, count = 50)
+        for (maximum in listOf(35, 36)) {
+            val selector = ExposureFrameSelector(frameRate = 30, requestedMaxFps = maximum)
+            assertEquals(if (maximum == 35) "pass_through" else "absolute_grid", selector.selectionMode)
+            assertEquals(if (maximum == 35) 50 else 30, frames.count(selector::select))
+        }
+    }
+
+    @Test
+    fun rejectsInvalidSourceRate() {
+        assertThrows(IllegalArgumentException::class.java) {
+            ExposureFrameSelector(frameRate = 30, requestedMaxFps = 0)
+        }
+    }
+
+    @Test
     fun repeatedSourceCallbacksNeverProduceDuplicateOutput() {
-        val selector = ExposureFrameSelector(frameRate = 30)
+        val selector = ExposureFrameSelector(frameRate = 30, requestedMaxFps = 60)
 
         assertTrue(selector.select(1_000_000_000L))
         assertFalse(selector.select(1_000_000_000L))
@@ -112,7 +147,7 @@ class ExposureFrameSelectorTest {
 
     @Test
     fun reportsSlowSourceCadenceInsteadOfJudgingIt() {
-        val selector = ExposureFrameSelector(frameRate = 30)
+        val selector = ExposureFrameSelector(frameRate = 30, requestedMaxFps = 60)
         (0..50)
             .map { 1_000_000_000L + it * 40_000_000L }
             .forEach(selector::select)
@@ -125,7 +160,7 @@ class ExposureFrameSelectorTest {
 
     @Test
     fun reportsExposureGapsAsMeasured() {
-        val selector = ExposureFrameSelector(frameRate = 30)
+        val selector = ExposureFrameSelector(frameRate = 30, requestedMaxFps = 60)
         listOf(1_000_000_000L, 1_040_000_000L, 1_100_000_000L)
             .forEach(selector::select)
 
@@ -134,7 +169,7 @@ class ExposureFrameSelectorTest {
 
     @Test
     fun hasNoQualityBeforeTwoSelectedExposures() {
-        val selector = ExposureFrameSelector(frameRate = 30)
+        val selector = ExposureFrameSelector(frameRate = 30, requestedMaxFps = 60)
         assertNull(selector.qualityOrNull())
         selector.select(1_000_000_000L)
         assertNull(selector.qualityOrNull())
@@ -142,7 +177,7 @@ class ExposureFrameSelectorTest {
 
     @Test
     fun rejectsTimestampRegressionAsAnArgumentError() {
-        val selector = ExposureFrameSelector(frameRate = 30)
+        val selector = ExposureFrameSelector(frameRate = 30, requestedMaxFps = 60)
         selector.select(1_000_000_000L)
         assertThrows(IllegalArgumentException::class.java) {
             selector.select(999_000_000L)
