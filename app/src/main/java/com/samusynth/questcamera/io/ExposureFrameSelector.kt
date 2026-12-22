@@ -16,8 +16,12 @@ internal data class ExposureSelectionQuality(
  * on one 20 ms lattice with identical SENSOR_TIMESTAMPs, so two selectors —
  * one per eye — make identical decisions and encode the same instants.
  */
-internal class ExposureFrameSelector(private val frameRate: Int) {
-    private var passThroughSource = false
+internal class ExposureFrameSelector(private val frameRate: Int, requestedMaxFps: Int) {
+    // Both eyes share the Camera2 request. A gap in one eye's pre-start samples
+    // must never change which exposures it keeps for the entire recording.
+    private val passThroughSource = requestedMaxFps <= PASS_THROUGH_SOURCE_MAX_HZ
+    val selectionMode: String = if (passThroughSource) "pass_through" else "absolute_grid"
+
     private var firstSelectedTimestampNs = NO_TIMESTAMP
     private var lastObservedTimestampNs = NO_TIMESTAMP
     private var lastSelectedTimestampNs = NO_TIMESTAMP
@@ -26,14 +30,14 @@ internal class ExposureFrameSelector(private val frameRate: Int) {
     private var maxSelectedGapNs = 0L
 
     init {
+        require(requestedMaxFps > 0) { "Requested source rate must be positive" }
         require(frameRate > 0) { "Frame rate must be positive" }
     }
 
     /** Nominal grid period on the sensor clock (33_333_333 ns at 30 Hz); bin edges are exact k/frameRate s. */
     val gridPeriodNs: Long = NANOS_PER_SECOND / frameRate
 
-    fun reset(passThroughSource: Boolean = false) {
-        this.passThroughSource = passThroughSource
+    fun reset() {
         firstSelectedTimestampNs = NO_TIMESTAMP
         lastObservedTimestampNs = NO_TIMESTAMP
         lastSelectedTimestampNs = NO_TIMESTAMP
@@ -99,6 +103,7 @@ internal class ExposureFrameSelector(private val frameRate: Int) {
     }
 
     companion object {
+        private const val PASS_THROUGH_SOURCE_MAX_HZ = 35
         private const val NO_TIMESTAMP = -1L
         private const val NO_BIN = -1L
         private const val NANOS_PER_SECOND = 1_000_000_000L
