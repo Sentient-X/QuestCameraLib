@@ -3,8 +3,9 @@
      once "always open with" is chosen the app is the default handler and is never re-prompted.
      Keep in step with RigUsbBridge.isRigDevice. -->
 <resources>
-    <!-- UVC wrist camera 32e4:9230 -->
+    <!-- UVC wrist cameras: Sonix 32e4:9230 and SunplusIT global-shutter 32e4:0234 -->
     <usb-device vendor-id="13028" product-id="37424" />
+    <usb-device vendor-id="13028" product-id="564" />
     <!-- Espressif 303a:* (ESP32-C6 gripper encoders) -->
     <usb-device vendor-id="12346" />
 </resources>
